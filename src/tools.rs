@@ -48,7 +48,7 @@ impl Ctx {
             store: Arc::new(Mutex::new(store)),
             backend,
             started_at: chrono::Utc::now(),
-            caller_scopes: crate::auth::ALL_SCOPES
+            caller_scopes: crate::scopes::ALL_SCOPES
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
@@ -531,8 +531,8 @@ fn conv_json(c: &Conversation) -> Value {
 
 /// Dispatch one tool call. Returns the JSON payload (mcp.rs wraps it as text content).
 pub async fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<Value> {
-    let required = crate::auth::required_scope(name);
-    if !crate::auth::scope_allows(&ctx.caller_scopes, required) {
+    let required = crate::scopes::required_scope(name);
+    if !crate::scopes::scope_allows(&ctx.caller_scopes, required) {
         bail!(
             "insufficient scope for tool '{name}': requires '{required}', caller has [{}]",
             ctx.caller_scopes.join(", ")
@@ -1648,7 +1648,7 @@ async fn dispatch_extra(ctx: &Ctx, name: &str, args: &Value) -> Result<Value> {
             let prompt = req_s(args, "prompt")?;
             let image_url = req_s(args, "image_url")?;
             {
-                let parsed = reqwest::Url::parse(&image_url)
+                let parsed = url::Url::parse(&image_url)
                     .map_err(|_| anyhow!("image_url is not a valid URL"))?;
                 let host = parsed.host_str().unwrap_or_default();
                 let local = matches!(host, "127.0.0.1" | "localhost" | "::1");
@@ -2648,67 +2648,75 @@ async fn dispatch_new2(ctx: &Ctx, name: &str, args: &Value) -> Result<Value> {
         }
         // ---------- async jobs ----------
         "chat_async" => {
-            let prompt = req_s(args, "prompt")?;
-            let job_id = new_id();
-            let notify = Arc::new(tokio::sync::Notify::new());
-            ctx.cancels
-                .lock()
-                .await
-                .insert(job_id.clone(), notify.clone());
-            ctx.jobs.lock().await.insert(
-                job_id.clone(),
-                Job {
-                    id: job_id.clone(),
-                    kind: "chat".into(),
-                    status: "running".into(),
-                    result: None,
-                    created_at: now(),
-                },
-            );
-            let ctx2 = ctx.clone();
-            let args2 = args.clone();
-            let job_id2 = job_id.clone();
-            // spawn_blocking + own runtime: call_tool futures are not
-            // required to be Send on this path.
-            tokio::task::spawn_blocking(move || {
-                let rt = match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(r) => r,
-                    Err(_) => return,
-                };
-                rt.block_on(async move {
-                    let mut a = json!({"prompt": prompt}).as_object().unwrap().clone();
-                    for k in ["persona_id", "model"] {
-                        if let Some(v) = args2.get(k) {
-                            a.insert(k.into(), v.clone());
-                        }
-                    }
-                    let call_args = Value::Object(a);
-                    let result = tokio::select! {
-                        r = call_tool(&ctx2, "chat", &call_args) => Some(r),
-                        _ = notify.notified() => None,
+            #[cfg(not(feature = "native"))]
+            {
+                let _ = args;
+                bail!("chat_async is not supported in stateless WASM workers; use chat instead");
+            }
+            #[cfg(feature = "native")]
+            {
+                let prompt = req_s(args, "prompt")?;
+                let job_id = new_id();
+                let notify = Arc::new(tokio::sync::Notify::new());
+                ctx.cancels
+                    .lock()
+                    .await
+                    .insert(job_id.clone(), notify.clone());
+                ctx.jobs.lock().await.insert(
+                    job_id.clone(),
+                    Job {
+                        id: job_id.clone(),
+                        kind: "chat".into(),
+                        status: "running".into(),
+                        result: None,
+                        created_at: now(),
+                    },
+                );
+                let ctx2 = ctx.clone();
+                let args2 = args.clone();
+                let job_id2 = job_id.clone();
+                // spawn_blocking + own runtime: call_tool futures are not
+                // required to be Send on this path.
+                tokio::task::spawn_blocking(move || {
+                    let rt = match tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(r) => r,
+                        Err(_) => return,
                     };
-                    let mut jobs = ctx2.jobs.lock().await;
-                    if let Some(j) = jobs.get_mut(&job_id2) {
-                        match result {
-                            Some(Ok(v)) => {
-                                j.status = "done".into();
-                                j.result = Some(v);
-                            }
-                            Some(Err(e)) => {
-                                j.status = "failed".into();
-                                j.result = Some(json!({"error": format!("{e:#}")}));
-                            }
-                            None => {
-                                j.status = "cancelled".into();
+                    rt.block_on(async move {
+                        let mut a = json!({"prompt": prompt}).as_object().unwrap().clone();
+                        for k in ["persona_id", "model"] {
+                            if let Some(v) = args2.get(k) {
+                                a.insert(k.into(), v.clone());
                             }
                         }
-                    }
+                        let call_args = Value::Object(a);
+                        let result = tokio::select! {
+                            r = call_tool(&ctx2, "chat", &call_args) => Some(r),
+                            _ = notify.notified() => None,
+                        };
+                        let mut jobs = ctx2.jobs.lock().await;
+                        if let Some(j) = jobs.get_mut(&job_id2) {
+                            match result {
+                                Some(Ok(v)) => {
+                                    j.status = "done".into();
+                                    j.result = Some(v);
+                                }
+                                Some(Err(e)) => {
+                                    j.status = "failed".into();
+                                    j.result = Some(json!({"error": format!("{e:#}")}));
+                                }
+                                None => {
+                                    j.status = "cancelled".into();
+                                }
+                            }
+                        }
+                    });
                 });
-            });
-            Ok(json!({"job_id": job_id, "status": "running"}))
+                Ok(json!({"job_id": job_id, "status": "running"}))
+            }
         }
         "job_status" => {
             let id = req_s(args, "id")?;
@@ -2721,28 +2729,36 @@ async fn dispatch_new2(ctx: &Ctx, name: &str, args: &Value) -> Result<Value> {
             )
         }
         "job_wait" => {
-            let id = req_s(args, "id")?;
-            let timeout = u(args, "timeout_seconds").unwrap_or(60).min(3600);
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
-            loop {
-                {
-                    let jobs = ctx.jobs.lock().await;
-                    let j = jobs
-                        .get(&id)
-                        .ok_or_else(|| anyhow!("job not found: {id}"))?;
-                    if j.status != "running" {
+            #[cfg(not(feature = "native"))]
+            {
+                let _ = args;
+                bail!("job_wait is not supported in stateless WASM workers");
+            }
+            #[cfg(feature = "native")]
+            {
+                let id = req_s(args, "id")?;
+                let timeout = u(args, "timeout_seconds").unwrap_or(60).min(3600);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
+                loop {
+                    {
+                        let jobs = ctx.jobs.lock().await;
+                        let j = jobs
+                            .get(&id)
+                            .ok_or_else(|| anyhow!("job not found: {id}"))?;
+                        if j.status != "running" {
+                            return Ok(
+                                json!({"job": {"id": j.id, "kind": j.kind, "status": j.status, "result": j.result}}),
+                            );
+                        }
+                    }
+                    if std::time::Instant::now() > deadline {
                         return Ok(
-                            json!({"job": {"id": j.id, "kind": j.kind, "status": j.status, "result": j.result}}),
+                            json!({"job": {"id": id, "status": "running"}, "timed_out": true,
+                                     "hint": "still working — call job_wait again or bot_stop"}),
                         );
                     }
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 }
-                if std::time::Instant::now() > deadline {
-                    return Ok(
-                        json!({"job": {"id": id, "status": "running"}, "timed_out": true,
-                                     "hint": "still working — call job_wait again or bot_stop"}),
-                    );
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             }
         }
         "job_list" => {
@@ -2767,6 +2783,7 @@ async fn dispatch_new2(ctx: &Ctx, name: &str, args: &Value) -> Result<Value> {
                 n.notify_waiters();
             }
             // Give the task a moment to observe cancellation.
+            #[cfg(feature = "native")]
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             let mut jobs = ctx.jobs.lock().await;
             if let Some(j) = jobs.get_mut(&target) {
@@ -3295,6 +3312,7 @@ async fn dispatch_new5(ctx: &Ctx, name: &str, args: &Value) -> Result<Value> {
 
 /// Cron scheduler: every 30s, run due enabled tasks, stamp next run,
 /// fire optional completion webhooks. Spawned in serve modes only.
+#[cfg(feature = "native")]
 pub async fn scheduler_loop(ctx: Ctx) {
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
     loop {

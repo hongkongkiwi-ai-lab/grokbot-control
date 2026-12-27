@@ -1107,10 +1107,8 @@ impl<H: HttpBackend> XaiHttpBackend<H> {
         let url = format!("{}{}", self.base_url, path);
         let auth = format!("Bearer {}", self.api_key);
         let payload = body.map(serde_json::to_vec).transpose()?;
-        let mut headers: Vec<(&str, &str)> = vec![
-            ("Authorization", &auth),
-            ("Accept", "application/json"),
-        ];
+        let mut headers: Vec<(&str, &str)> =
+            vec![("Authorization", &auth), ("Accept", "application/json")];
         if payload.is_some() {
             headers.push(("Content-Type", "application/json"));
         }
@@ -1202,7 +1200,12 @@ impl<H: HttpBackend> GrokBackend for XaiHttpBackend<H> {
     async fn chat(&self, req: ChatRequest) -> Result<ChatReply> {
         let body = chat_body(&req, false);
         let v = self
-            .send_json(HttpMethod::Post, "/chat/completions", Some(&body), "chat/completions")
+            .send_json(
+                HttpMethod::Post,
+                "/chat/completions",
+                Some(&body),
+                "chat/completions",
+            )
             .await?;
         parse_chat_value(&v, &req.model)
     }
@@ -1235,7 +1238,12 @@ impl<H: HttpBackend> GrokBackend for XaiHttpBackend<H> {
             "model": model, "prompt": prompt, "n": n.max(1), "response_format": "url",
         });
         let v = self
-            .send_json(HttpMethod::Post, "/images/generations", Some(&body), "images/generations")
+            .send_json(
+                HttpMethod::Post,
+                "/images/generations",
+                Some(&body),
+                "images/generations",
+            )
             .await?;
         let mut out = vec![];
         if let Some(arr) = v["data"].as_array() {
@@ -1274,7 +1282,12 @@ impl<H: HttpBackend> GrokBackend for XaiHttpBackend<H> {
             }],
         });
         let v = self
-            .send_json(HttpMethod::Post, "/chat/completions", Some(&body), "vision chat")
+            .send_json(
+                HttpMethod::Post,
+                "/chat/completions",
+                Some(&body),
+                "vision chat",
+            )
             .await?;
         parse_chat_value(&v, model)
     }
@@ -1282,7 +1295,12 @@ impl<H: HttpBackend> GrokBackend for XaiHttpBackend<H> {
     async fn video_generate(&self, prompt: &str, model: &str) -> Result<VideoResult> {
         let body = serde_json::json!({"model": model, "prompt": prompt});
         let v = self
-            .send_json(HttpMethod::Post, "/videos/generations", Some(&body), "videos/generations")
+            .send_json(
+                HttpMethod::Post,
+                "/videos/generations",
+                Some(&body),
+                "videos/generations",
+            )
             .await?;
         let url_out = v["data"][0]["url"].as_str().or_else(|| v["url"].as_str());
         Ok(VideoResult {
@@ -1295,7 +1313,14 @@ impl<H: HttpBackend> GrokBackend for XaiHttpBackend<H> {
 
     async fn file_upload(&self, filename: &str, bytes: Vec<u8>) -> Result<FileInfo> {
         let v = self
-            .send_multipart("/files", "purpose", "assistants", filename, &bytes, "files upload")
+            .send_multipart(
+                "/files",
+                "purpose",
+                "assistants",
+                filename,
+                &bytes,
+                "files upload",
+            )
             .await?;
         Ok(FileInfo {
             id: v["id"].as_str().unwrap_or_default().to_string(),
@@ -1325,7 +1350,12 @@ impl<H: HttpBackend> GrokBackend for XaiHttpBackend<H> {
 
     async fn file_delete(&self, file_id: &str) -> Result<()> {
         let _ = self
-            .send_json(HttpMethod::Delete, &format!("/files/{file_id}"), None, "files delete")
+            .send_json(
+                HttpMethod::Delete,
+                &format!("/files/{file_id}"),
+                None,
+                "files delete",
+            )
             .await
             .or_else(|_| -> Result<serde_json::Value> { Ok(serde_json::json!({})) })?;
         Ok(())

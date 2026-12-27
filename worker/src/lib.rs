@@ -11,7 +11,7 @@ use grokbot_control::tools::Ctx;
 use grokbot_control::{SERVER_NAME, VERSION};
 use serde_json::{json, Value};
 use std::sync::Arc;
-use worker::{Context, Env, Fetch, Headers, Method, Request, RequestInit, Response, event};
+use worker::{event, Context, Env, Fetch, Headers, Method, Request, RequestInit, Response};
 
 #[derive(Clone, Default)]
 struct WorkerHttpClient;
@@ -105,7 +105,8 @@ fn ctx_from_env(env: &Env) -> Result<Ctx> {
     let backend: Arc<dyn GrokBackend> = match backend_mode.as_str() {
         "mock" => Arc::new(MockBackend),
         "live" => {
-            let key = api_key.ok_or_else(|| anyhow!("GROKBOT_BACKEND=live requires XAI_API_KEY"))?;
+            let key =
+                api_key.ok_or_else(|| anyhow!("GROKBOT_BACKEND=live requires XAI_API_KEY"))?;
             Arc::new(XaiHttpBackend::new(key, base_url, WorkerHttpClient)?)
         }
         _ => match api_key {

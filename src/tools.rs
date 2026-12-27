@@ -48,7 +48,7 @@ impl Ctx {
             store: Arc::new(Mutex::new(store)),
             backend,
             started_at: chrono::Utc::now(),
-            caller_scopes: crate::auth::ALL_SCOPES
+            caller_scopes: crate::scopes::ALL_SCOPES
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
@@ -531,8 +531,8 @@ fn conv_json(c: &Conversation) -> Value {
 
 /// Dispatch one tool call. Returns the JSON payload (mcp.rs wraps it as text content).
 pub async fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<Value> {
-    let required = crate::auth::required_scope(name);
-    if !crate::auth::scope_allows(&ctx.caller_scopes, required) {
+    let required = crate::scopes::required_scope(name);
+    if !crate::scopes::scope_allows(&ctx.caller_scopes, required) {
         bail!(
             "insufficient scope for tool '{name}': requires '{required}', caller has [{}]",
             ctx.caller_scopes.join(", ")
@@ -1648,7 +1648,7 @@ async fn dispatch_extra(ctx: &Ctx, name: &str, args: &Value) -> Result<Value> {
             let prompt = req_s(args, "prompt")?;
             let image_url = req_s(args, "image_url")?;
             {
-                let parsed = reqwest::Url::parse(&image_url)
+                let parsed = url::Url::parse(&image_url)
                     .map_err(|_| anyhow!("image_url is not a valid URL"))?;
                 let host = parsed.host_str().unwrap_or_default();
                 let local = matches!(host, "127.0.0.1" | "localhost" | "::1");
@@ -2648,6 +2648,13 @@ async fn dispatch_new2(ctx: &Ctx, name: &str, args: &Value) -> Result<Value> {
         }
         // ---------- async jobs ----------
         "chat_async" => {
+            #[cfg(not(feature = "native"))]
+            {
+                let _ = args;
+                bail!("chat_async is not supported in stateless WASM workers; use chat instead");
+            }
+            #[cfg(feature = "native")]
+            {
             let prompt = req_s(args, "prompt")?;
             let job_id = new_id();
             let notify = Arc::new(tokio::sync::Notify::new());
@@ -2709,6 +2716,7 @@ async fn dispatch_new2(ctx: &Ctx, name: &str, args: &Value) -> Result<Value> {
                 });
             });
             Ok(json!({"job_id": job_id, "status": "running"}))
+            }
         }
         "job_status" => {
             let id = req_s(args, "id")?;
@@ -2721,6 +2729,13 @@ async fn dispatch_new2(ctx: &Ctx, name: &str, args: &Value) -> Result<Value> {
             )
         }
         "job_wait" => {
+            #[cfg(not(feature = "native"))]
+            {
+                let _ = args;
+                bail!("job_wait is not supported in stateless WASM workers");
+            }
+            #[cfg(feature = "native")]
+            {
             let id = req_s(args, "id")?;
             let timeout = u(args, "timeout_seconds").unwrap_or(60).min(3600);
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
@@ -2743,6 +2758,7 @@ async fn dispatch_new2(ctx: &Ctx, name: &str, args: &Value) -> Result<Value> {
                     );
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
             }
         }
         "job_list" => {
@@ -2767,6 +2783,7 @@ async fn dispatch_new2(ctx: &Ctx, name: &str, args: &Value) -> Result<Value> {
                 n.notify_waiters();
             }
             // Give the task a moment to observe cancellation.
+            #[cfg(feature = "native")]
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             let mut jobs = ctx.jobs.lock().await;
             if let Some(j) = jobs.get_mut(&target) {
@@ -3295,6 +3312,7 @@ async fn dispatch_new5(ctx: &Ctx, name: &str, args: &Value) -> Result<Value> {
 
 /// Cron scheduler: every 30s, run due enabled tasks, stamp next run,
 /// fire optional completion webhooks. Spawned in serve modes only.
+#[cfg(feature = "native")]
 pub async fn scheduler_loop(ctx: Ctx) {
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
     loop {

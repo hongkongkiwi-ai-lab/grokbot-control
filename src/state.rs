@@ -474,6 +474,7 @@ impl AppState {
 pub struct Store {
     pub state: AppState,
     path: Option<PathBuf>,
+    #[cfg(feature = "native")]
     #[allow(dead_code)]
     lock_file: Option<std::fs::File>,
     last_saved_hash: std::sync::Mutex<u64>,
@@ -570,7 +571,9 @@ fn newest_valid_backup(state_path: &Path) -> Option<(PathBuf, AppState)> {
 impl Store {
     pub fn load(path: Option<PathBuf>) -> Result<Self> {
         // Single-writer guard: hold an OS lock on a sibling file for life.
+        #[cfg(feature = "native")]
         let mut lock_file = None;
+        #[cfg(feature = "native")]
         if let Some(p) = &path {
             if let Some(parent) = p.parent() {
                 if !parent.as_os_str().is_empty() {
@@ -631,6 +634,7 @@ impl Store {
         let store = Self {
             state,
             path,
+            #[cfg(feature = "native")]
             lock_file,
             last_saved_hash: std::sync::Mutex::new(0),
             recovered_from,
@@ -645,6 +649,7 @@ impl Store {
         Self {
             state: AppState::default(),
             path: None,
+            #[cfg(feature = "native")]
             lock_file: None,
             last_saved_hash: std::sync::Mutex::new(0),
             recovered_from: None,

@@ -3,12 +3,16 @@
 //! Credentials: xAI API key, or an OAuth token set from
 //! `grokbot-control login` (sent as Bearer; refreshed lazily).
 
+#[cfg(feature = "native")]
 use crate::auth::{self, TokenSet};
+use crate::http_backend::{HttpBackend, HttpMethod};
 use crate::state::{BotToolDef, Message};
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "native")]
 use std::sync::Arc;
+#[cfg(feature = "native")]
 use tokio::sync::Mutex;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -181,12 +185,14 @@ pub struct VideoResult {
 }
 
 /// How the live backend proves itself to xAI.
+#[cfg(feature = "native")]
 #[derive(Clone)]
 pub enum Credential {
     ApiKey(String),
     OAuth(Arc<Mutex<TokenSet>>),
 }
 
+#[cfg(feature = "native")]
 impl Credential {
     pub fn kind(&self) -> &'static str {
         match self {
@@ -218,7 +224,7 @@ pub fn validate_base_url(raw: &str) -> Result<String> {
     if trimmed.is_empty() {
         bail!("XAI_BASE_URL is empty");
     }
-    let url = reqwest::Url::parse(trimmed)
+    let url = url::Url::parse(trimmed)
         .with_context(|| format!("XAI_BASE_URL '{raw}' is not a valid URL"))?;
     let host = url.host_str().unwrap_or_default();
     let local = matches!(host, "127.0.0.1" | "localhost" | "::1");
@@ -517,12 +523,14 @@ pub fn mock_models() -> Vec<ModelInfo> {
 }
 
 /// Live xAI API backend. Credential is an API key or OAuth token set.
+#[cfg(feature = "native")]
 pub struct XaiBackend {
     credential: Credential,
     base_url: String,
     client: reqwest::Client,
 }
 
+#[cfg(feature = "native")]
 impl XaiBackend {
     pub fn new(credential: Credential, base_url: Option<String>) -> Result<Self> {
         let raw = base_url
@@ -703,6 +711,7 @@ fn parse_chat_value(v: &serde_json::Value, fallback_model: &str) -> Result<ChatR
     })
 }
 
+#[cfg(feature = "native")]
 #[async_trait]
 impl GrokBackend for XaiBackend {
     fn name(&self) -> &str {
@@ -1063,14 +1072,353 @@ impl GrokBackend for XaiBackend {
     }
 }
 
+/// Platform-agnostic xAI API backend backed by any `HttpBackend` (used by
+/// the Cloudflare Worker WASM runtime and other non-reqwest hosts).
+pub struct XaiHttpBackend<H: HttpBackend> {
+    api_key: String,
+    base_url: String,
+    http: H,
+}
+
+impl<H: HttpBackend> XaiHttpBackend<H> {
+    pub fn new(api_key: String, base_url: Option<String>, http: H) -> Result<Self> {
+        let key = api_key.trim().to_string();
+        if key.is_empty() {
+            bail!("XAI_API_KEY is empty");
+        }
+        let raw = base_url
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "https://api.x.ai/v1".to_string());
+        let base_url = validate_base_url(&raw)?;
+        Ok(Self {
+            api_key: key,
+            base_url,
+            http,
+        })
+    }
+
+    async fn send_json(
+        &self,
+        method: HttpMethod,
+        path: &str,
+        body: Option<&serde_json::Value>,
+        what: &str,
+    ) -> Result<serde_json::Value> {
+        let url = format!("{}{}", self.base_url, path);
+        let auth = format!("Bearer {}", self.api_key);
+        let payload = body.map(serde_json::to_vec).transpose()?;
+        let mut headers: Vec<(&str, &str)> = vec![
+            ("Authorization", &auth),
+            ("Accept", "application/json"),
+        ];
+        if payload.is_some() {
+            headers.push(("Content-Type", "application/json"));
+        }
+        let resp = self
+            .http
+            .request(method, &url, &headers, payload.as_deref())
+            .await
+            .with_context(|| format!("xAI {what} request failed"))?;
+        let text = String::from_utf8_lossy(&resp.body);
+        if resp.status == 401 {
+            bail!(
+                "xAI returned 401 for {what}. Your XAI_API_KEY was rejected. Detail: {}",
+                text.chars().take(200).collect::<String>()
+            );
+        }
+        if !(200..300).contains(&resp.status) {
+            bail!(
+                "xAI API returned {} for {what}: {}",
+                resp.status,
+                text.chars().take(300).collect::<String>()
+            );
+        }
+        serde_json::from_slice(&resp.body).with_context(|| format!("parse xAI {what} response"))
+    }
+
+    async fn send_multipart(
+        &self,
+        path: &str,
+        field_name: &str,
+        field_val: &str,
+        file_name: &str,
+        file_bytes: &[u8],
+        what: &str,
+    ) -> Result<serde_json::Value> {
+        let boundary = format!("----grokbot{}", uuid::Uuid::new_v4().simple());
+        let mut body = Vec::with_capacity(file_bytes.len() + 256);
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{field_name}\"\r\n\r\n{field_val}\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{file_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(file_bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let url = format!("{}{}", self.base_url, path);
+        let auth = format!("Bearer {}", self.api_key);
+        let ct = format!("multipart/form-data; boundary={boundary}");
+        let headers = [
+            ("Authorization", auth.as_str()),
+            ("Content-Type", ct.as_str()),
+            ("Accept", "application/json"),
+        ];
+        let resp = self
+            .http
+            .request(HttpMethod::Post, &url, &headers, Some(&body))
+            .await
+            .with_context(|| format!("xAI {what} request failed"))?;
+        let text = String::from_utf8_lossy(&resp.body);
+        if !(200..300).contains(&resp.status) {
+            bail!(
+                "xAI API returned {} for {what}: {}",
+                resp.status,
+                text.chars().take(300).collect::<String>()
+            );
+        }
+        serde_json::from_slice(&resp.body).with_context(|| format!("parse xAI {what} response"))
+    }
+}
+
+#[async_trait]
+impl<H: HttpBackend> GrokBackend for XaiHttpBackend<H> {
+    fn name(&self) -> &str {
+        "xai-live"
+    }
+    fn is_live(&self) -> bool {
+        true
+    }
+    fn credential_info(&self) -> (String, String) {
+        ("api_key".into(), "XAI_API_KEY".into())
+    }
+
+    async fn chat(&self, req: ChatRequest) -> Result<ChatReply> {
+        let body = chat_body(&req, false);
+        let v = self
+            .send_json(HttpMethod::Post, "/chat/completions", Some(&body), "chat/completions")
+            .await?;
+        parse_chat_value(&v, &req.model)
+    }
+
+    async fn list_models(&self) -> Result<Vec<ModelInfo>> {
+        let v = self
+            .send_json(HttpMethod::Get, "/models", None, "models")
+            .await?;
+        let mut out = vec![];
+        if let Some(arr) = v["data"].as_array() {
+            for m in arr {
+                if let Some(id) = m["id"].as_str() {
+                    out.push(ModelInfo {
+                        id: id.to_string(),
+                        description: format!("xAI model {id}"),
+                        context_window: None,
+                        live: true,
+                    });
+                }
+            }
+        }
+        if out.is_empty() {
+            bail!("xAI /models returned no models — the credential may lack model access.");
+        }
+        Ok(out)
+    }
+
+    async fn image_generate(&self, prompt: &str, model: &str, n: u32) -> Result<Vec<ImageResult>> {
+        let body = serde_json::json!({
+            "model": model, "prompt": prompt, "n": n.max(1), "response_format": "url",
+        });
+        let v = self
+            .send_json(HttpMethod::Post, "/images/generations", Some(&body), "images/generations")
+            .await?;
+        let mut out = vec![];
+        if let Some(arr) = v["data"].as_array() {
+            for item in arr {
+                out.push(ImageResult {
+                    prompt: prompt.to_string(),
+                    model: model.to_string(),
+                    url: item["url"].as_str().map(|s| s.to_string()),
+                    b64_json: item["b64_json"].as_str().map(|s| s.to_string()),
+                    revised_prompt: item["revised_prompt"].as_str().map(|s| s.to_string()),
+                    backend: "xai-live".into(),
+                });
+            }
+        }
+        if out.is_empty() {
+            bail!("xAI image response contained no images");
+        }
+        Ok(out)
+    }
+
+    async fn vision_chat(
+        &self,
+        prompt: &str,
+        image_url: &str,
+        model: &str,
+        max_tokens: u32,
+    ) -> Result<ChatReply> {
+        let body = serde_json::json!({
+            "model": model, "max_tokens": max_tokens,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": image_url, "detail": "high"}}
+                ]
+            }],
+        });
+        let v = self
+            .send_json(HttpMethod::Post, "/chat/completions", Some(&body), "vision chat")
+            .await?;
+        parse_chat_value(&v, model)
+    }
+
+    async fn video_generate(&self, prompt: &str, model: &str) -> Result<VideoResult> {
+        let body = serde_json::json!({"model": model, "prompt": prompt});
+        let v = self
+            .send_json(HttpMethod::Post, "/videos/generations", Some(&body), "videos/generations")
+            .await?;
+        let url_out = v["data"][0]["url"].as_str().or_else(|| v["url"].as_str());
+        Ok(VideoResult {
+            prompt: prompt.to_string(),
+            model: model.to_string(),
+            url: url_out.map(|s| s.to_string()),
+            backend: "xai-live".into(),
+        })
+    }
+
+    async fn file_upload(&self, filename: &str, bytes: Vec<u8>) -> Result<FileInfo> {
+        let v = self
+            .send_multipart("/files", "purpose", "assistants", filename, &bytes, "files upload")
+            .await?;
+        Ok(FileInfo {
+            id: v["id"].as_str().unwrap_or_default().to_string(),
+            filename: v["filename"].as_str().unwrap_or(filename).to_string(),
+            bytes: v["bytes"].as_u64().or(Some(bytes.len() as u64)),
+            backend: "xai-live".into(),
+        })
+    }
+
+    async fn file_list(&self) -> Result<Vec<FileInfo>> {
+        let v = self
+            .send_json(HttpMethod::Get, "/files", None, "files list")
+            .await?;
+        let mut out = vec![];
+        if let Some(arr) = v["data"].as_array() {
+            for f in arr {
+                out.push(FileInfo {
+                    id: f["id"].as_str().unwrap_or_default().to_string(),
+                    filename: f["filename"].as_str().unwrap_or_default().to_string(),
+                    bytes: f["bytes"].as_u64(),
+                    backend: "xai-live".into(),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    async fn file_delete(&self, file_id: &str) -> Result<()> {
+        let _ = self
+            .send_json(HttpMethod::Delete, &format!("/files/{file_id}"), None, "files delete")
+            .await
+            .or_else(|_| -> Result<serde_json::Value> { Ok(serde_json::json!({})) })?;
+        Ok(())
+    }
+
+    async fn embed(&self, texts: &[String], model: &str) -> Result<Vec<Vec<f32>>> {
+        let body = serde_json::json!({"model": model, "input": texts});
+        let v = self
+            .send_json(HttpMethod::Post, "/embeddings", Some(&body), "embeddings")
+            .await?;
+        let mut items: Vec<(usize, Vec<f32>)> = vec![];
+        if let Some(arr) = v["data"].as_array() {
+            for item in arr {
+                let idx = item["index"].as_u64().unwrap_or(0) as usize;
+                let emb: Vec<f32> = item["embedding"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_f64().map(|f| f as f32))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                items.push((idx, emb));
+            }
+        }
+        items.sort_by_key(|(i, _)| *i);
+        if items.len() != texts.len() {
+            bail!(
+                "xAI embeddings returned {} vectors for {} inputs",
+                items.len(),
+                texts.len()
+            );
+        }
+        Ok(items.into_iter().map(|(_, e)| e).collect())
+    }
+
+    async fn audio_transcribe(&self, audio_b64: &str, format: &str, model: &str) -> Result<String> {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(audio_b64)
+            .context("audio data is not valid base64")?;
+        let v = self
+            .send_multipart(
+                "/audio/transcriptions",
+                "model",
+                model,
+                &format!("audio.{format}"),
+                &bytes,
+                "audio/transcriptions",
+            )
+            .await?;
+        Ok(v["text"].as_str().unwrap_or_default().to_string())
+    }
+
+    async fn audio_speak(&self, text: &str, voice: &str, model: &str) -> Result<String> {
+        let body = serde_json::json!({
+            "model": model, "input": text, "voice": voice, "response_format": "mp3",
+        });
+        let url = format!("{}/audio/speech", self.base_url);
+        let auth = format!("Bearer {}", self.api_key);
+        let payload = serde_json::to_vec(&body)?;
+        let headers = [
+            ("Authorization", auth.as_str()),
+            ("Content-Type", "application/json"),
+        ];
+        let resp = self
+            .http
+            .request(HttpMethod::Post, &url, &headers, Some(&payload))
+            .await
+            .context("xAI audio/speech request failed")?;
+        if !(200..300).contains(&resp.status) {
+            let t = String::from_utf8_lossy(&resp.body);
+            bail!(
+                "xAI audio/speech returned {}: {}",
+                resp.status,
+                t.chars().take(200).collect::<String>()
+            );
+        }
+        use base64::Engine;
+        Ok(base64::engine::general_purpose::STANDARD.encode(&resp.body))
+    }
+}
+
 /// Pick a backend: `mock` | `live` | `auto`.
 /// Credential precedence (auto): `--backend-auth` / GROKBOT_CREDENTIAL
 /// (`oauth` | `api_key`) wins; otherwise OAuth login token, then
 /// XAI_API_KEY, then mock.
+#[cfg(feature = "native")]
 pub fn select_backend(mode: &str) -> Result<Arc<dyn GrokBackend>> {
     select_backend_with(mode, None)
 }
 
+#[cfg(feature = "native")]
 pub fn select_backend_with(
     mode: &str,
     credential_pref: Option<&str>,

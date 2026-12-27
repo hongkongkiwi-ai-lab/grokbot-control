@@ -1,4 +1,6 @@
 /target
+/worker/build
+/worker/target
 grokbot-state.json
 *.json.tmp
 .DS_Store

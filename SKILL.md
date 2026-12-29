@@ -1,12 +1,12 @@
 ---
 name: grokbot-control
-description: Manage GrokBot (xAI Grok bot) — chat, conversations, personas, templates, memory, documents, tasks, safety, usage — via the grokbot-control CLI or MCP tools.
+description: Manage GrokBot (xAI Grok) — chat, conversations, personas, templates, memory, documents, tasks, safety, usage — via CLI or MCP.
 license: MIT
 ---
 
-# GrokBot Control
+# GrokBot Control (`grokbot-control`)
 
-Use this skill whenever you need to operate GrokBot: talk to it, retune it, manage its conversations/personas/memory/knowledge/tasks, check its health, or back it up.
+Rust CLI, MCP server (stdio / Streamable HTTP / legacy SSE), and Cloudflare Worker for managing GrokBot (xAI Grok) — profiles, multi-bot routing, conversations, personas, prompt templates, persistent memory, documents, scheduled tasks/routines, safety policies, usage/cost tracking, media tools, and state backups.
 
 ## Installation
 
@@ -23,109 +23,137 @@ cargo build --release
 # Binary: ./target/release/grokbot-control
 ```
 
-## Authentication and Environment Variables
+## Configuration & Environment Variables
 
-| Variable | Purpose |
-| --- | --- |
-| `XAI_API_KEY` | Live xAI API key (when unset and not logged in, falls back to deterministic `mock` backend) |
-| `GROKBOT_BACKEND` | `auto` (default), `live` (fail fast without key/OAuth), or `mock` (offline deterministic) |
-| `GROKBOT_CREDENTIAL` | Credential preference: `auto`, `oauth`, or `api_key` |
-| `XAI_BASE_URL` | Override xAI API base URL (default: `https://api.x.ai/v1`) |
-| `GROKBOT_STATE_FILE` | State JSON file path (default: `~/.local/share/grokbot-control/state.json`) |
-| `GROKBOT_PROFILE` | Named profile isolating state under `~/.local/share/grokbot-control/profiles/<name>/` |
-| `GROKBOT_TRANSPORT` | MCP transport: `stdio` (default), `http`, `sse`, or `all` |
-| `GROKBOT_HTTP_ADDR` | HTTP/SSE listen address (default: `127.0.0.1:8080`) |
-| `MCP_AUTH_TOKEN` | Bearer token required for HTTP/SSE MCP endpoints |
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `XAI_API_KEY` | Live mode | unset | xAI API key. When unset and not logged in via OAuth, `auto` falls back to the deterministic `mock` backend. |
+| `XAI_BASE_URL` | Optional | `https://api.x.ai/v1` | xAI API base URL override. |
+| `GROKBOT_BACKEND` | Optional | `auto` | Backend selection: `auto`, `live` (fail fast without key/OAuth), or `mock` (offline deterministic). |
+| `GROKBOT_CREDENTIAL` | Optional | unset | Explicit credential override. |
+| `GROKBOT_STATE_FILE` | Optional | `~/.local/share/grokbot-control/state.json` | Persistent JSON state file path. |
+| `GROKBOT_PROFILE` | Optional | unset | Named profile isolating state under `~/.local/share/grokbot-control/profiles/<name>/`. |
+| `GROKBOT_TRANSPORT` | Optional | `stdio` | MCP transport: `stdio`, `http`, `sse`, or `all`. |
+| `GROKBOT_HTTP_ADDR` | Optional | `127.0.0.1:8080` | HTTP/SSE listen address. |
+| `MCP_AUTH_TOKEN` | Optional | unset | Bearer token required for HTTP/SSE MCP endpoints. |
+| `GROKBOT_CONFIG_DIR` | Optional | `~/.config/grokbot-control` | Config directory override. |
+| `GROKBOT_AUTH_FILE` | Optional | `<config_dir>/auth.json` | OAuth token storage path. |
+| `GROK_EMBED_MODEL` | Optional | `mock-embed-32` | Embedding model for `embed_text` / `semantic_search`. |
+| `GROK_OAUTH_ISSUER` / `GROK_OAUTH_CLIENT_ID` / `GROK_OAUTH_SCOPE` | Optional | defaults | OAuth issuer, client ID, and scope overrides (`GROKBOT_OAUTH_CLIENT_ID` also supported). |
+| `GROK_OAUTH_AUTHORIZE_URL` / `GROK_OAUTH_TOKEN_URL` / `GROK_OAUTH_DEVICE_URL` | Optional | discovery | Explicit OAuth endpoint overrides. |
 
-OAuth login:
+OAuth login commands:
 
 ```bash
-grokbot-control login            # browser OAuth (PKCE)
-grokbot-control login --device   # headless device flow
-grokbot-control whoami           # show active login / credential status
-grokbot-control logout           # remove stored OAuth tokens
+grokbot-control login                 # Browser OAuth (PKCE)
+grokbot-control login --device        # Headless device flow
+grokbot-control whoami                # Show active login / credential status
+grokbot-control logout                # Remove stored OAuth tokens
 ```
 
-## Way 1 — MCP tools (preferred if connected)
+## CLI Usage
 
-If `grokbot-control` tools (`bot_get_profile`, `chat`, `persona_list`, `memory_store`, etc.) are in your tool list, call them directly. Start with `diagnostics` (health) and `bot_get_profile` (current config).
+Binary name: `grokbot-control`. Every MCP tool is directly callable as a CLI subcommand (`run <tool>`), with hyphens and underscores interchangeable. Output is JSON on stdout.
 
-MCP server configuration (`stdio`):
+```bash
+# List all 112 tools
+grokbot-control tools --plain
+
+# Diagnostics and profile
+grokbot-control status
+grokbot-control run diagnostics
+grokbot-control run bot_get_profile
+
+# One-shot chat
+grokbot-control chat "tell me a joke"
+grokbot-control run chat --prompt "hello" --temperature 0.2
+
+# Conversations, personas, memory
+grokbot-control run conversation-create --title "Release help"
+grokbot-control run conversation_send --id <id> --content "hi"
+grokbot-control run persona_list
+grokbot-control run memory_store --key owner --value Andy --tags person,admin
+grokbot-control run memory_recall --args '{"key":"owner"}'
+
+# Global flags before subcommand
+grokbot-control --state-file /path/state.json --backend mock run chat --prompt hi
+```
+
+Argument passing: `--flag value`, `--flag=false` for booleans, `--variables '{"name":"Ada"}'` for JSON objects/arrays, or `--args '{...}'` for a full JSON argument object.
+
+## MCP Server Usage
+
+### Stdio (default)
+
+```bash
+grokbot-control
+```
+
+Example MCP client config:
 
 ```json
 {
   "mcpServers": {
     "grokbot-control": {
       "command": "grokbot-control",
-      "args": [],
-      "env": {
-        "XAI_API_KEY": "..."
+      "args": []
+    }
+  }
+}
+```
+
+### Streamable HTTP / Legacy SSE
+
+```bash
+grokbot-control --transport http --http-addr 127.0.0.1:8080 --auth-token my-secret
+grokbot-control --transport all --http-addr 127.0.0.1:8080 --auth-token my-secret
+```
+
+Example HTTP client config:
+
+```json
+{
+  "mcpServers": {
+    "grokbot-control": {
+      "type": "http",
+      "url": "http://127.0.0.1:8080/mcp",
+      "headers": {
+        "Authorization": "Bearer <MCP_AUTH_TOKEN>"
       }
     }
   }
 }
 ```
 
-HTTP/SSE server modes:
-
-```bash
-grokbot-control --transport http --http-addr 127.0.0.1:8080 --auth-token my-secret
-grokbot-control --transport sse --http-addr 127.0.0.1:8080 --auth-token my-secret
-grokbot-control --transport all --http-addr 127.0.0.1:8080 --auth-token my-secret
-```
-
-## Way 2 — CLI (always works from a shell)
-
-Binary: `grokbot-control`. Every MCP tool is a CLI command — arguments are validated and coerced from the tool's own schema:
-
-```bash
-grokbot-control tools --plain                       # list all tools
-grokbot-control run chat --prompt "hello" --temperature 0.2
-grokbot-control run conversation-create --title "Release help"
-grokbot-control run conversation_send --id <id> --content "hi"
-grokbot-control run persona_list
-grokbot-control run memory_store --key owner --value Andy --tags person,admin
-grokbot-control run memory_recall --args '{"key":"owner"}'
-grokbot-control chat tell me a joke                 # shortcut: one-shot chat
-grokbot-control status                              # shortcut: diagnostics
-grokbot-control doctor                              # backend + state diagnostics
-grokbot-control repl                                # interactive shell
-```
-
-CLI tips:
-- Hyphens and underscores are interchangeable (`conversation-create` == `conversation_create`).
-- `--tags a,b` is a list, `--enabled` / `--enabled=false` is a boolean, `--variables '{"name":"Ada"}'`-style JSON works for objects/arrays, and `--args '{...}'` passes a whole JSON argument object.
-- Output is JSON on stdout. A failed call prints `{"ok": false, "error": ..., "usage": ...}` and exits `1`.
-- Global flags come before the subcommand: `grokbot-control --state-file /path/state.json --backend mock run chat --prompt hi`.
-
-## Cloudflare Worker
+### Cloudflare Worker
 
 `worker/` provides a pure-WASM Cloudflare Worker exposing all GrokBot Control MCP tools, resources, and prompts over stateless Streamable HTTP (`POST /mcp`, `POST /`, `GET /health`):
 
 ```bash
 cd worker && ./build.sh
 npx wrangler secret put XAI_API_KEY   # optional; defaults to mock backend
-npx wrangler secret put MCP_API_KEY   # optional
+npx wrangler secret put MCP_API_KEY   # optional bearer auth
 npx wrangler deploy
 ```
 
-## Choosing a backend
+## Tools
 
-- Default `auto`: live xAI when `XAI_API_KEY` or OAuth login is configured, otherwise the offline `mock` (deterministic, free, replies are labelled `[mock grok ...]`).
-- Never claim a reply is real Grok output when the backend is `mock`. Check with `run bot_provider_status` or `status` if unsure.
-- `--backend live` fails fast without a key/login; `--backend mock` never networks.
+All 112 MCP tools defined in `src/tools.rs`:
 
-## Operating playbook
+- **Bot & Profile**: `bot_get_profile`, `bot_update_config`, `bot_list_models`, `bot_provider_status`, `bot_test_connection`, `bot_get_model`, `bot_set_default_model`, `bot_status`, `bot_stop`, `list_bots`, `create_bot`, `update_bot`, `delete_bot`, `activate_bot`
+- **Chat, Jobs & Text**: `chat`, `chat_batch`, `chat_async`, `chat_stream`, `job_status`, `job_wait`, `job_list`, `model_compare`, `token_count`, `text_summarize`, `text_translate`
+- **Conversations**: `conversation_create`, `conversation_list`, `conversation_get`, `conversation_send`, `conversation_add_message`, `conversation_message_edit`, `conversation_message_delete`, `conversation_fork`, `conversation_summarize`, `conversation_export`, `conversation_delete`, `conversation_rename`, `conversation_set_flags`, `conversation_search`, `conversation_clear`, `conversation_stats`
+- **Personas**: `persona_list`, `persona_create`, `persona_update`, `persona_delete`, `persona_activate`, `persona_duplicate`, `persona_export`, `persona_import`, `persona_prompt_history`, `persona_rollback`, `persona_ab_test`
+- **Templates**: `template_list`, `template_create`, `template_update`, `template_delete`, `template_render`, `template_duplicate`
+- **Memory & Semantic Search**: `memory_store`, `memory_recall`, `memory_list`, `memory_delete`, `memory_export`, `memory_clear`, `memory_stats`, `embed_text`, `semantic_search`
+- **Documents & Files**: `document_add`, `document_list`, `document_get`, `document_search`, `document_update`, `document_delete`, `file_upload`, `file_list`, `file_delete`
+- **Tasks & Routines**: `task_create`, `task_list`, `task_update`, `task_set_enabled`, `task_delete`, `task_run`, `routines`
+- **Bot Tools & Safety**: `bot_tools_list`, `bot_tool_set_enabled`, `bot_tool_define`, `bot_tool_defs_list`, `bot_tool_delete`, `bot_safety_get`, `bot_safety_update`
+- **Search & Media**: `web_search`, `x_search`, `image_generate`, `image_understand`, `video_generate`, `audio_transcribe`, `audio_speak`
+- **Usage, Logs & State**: `usage_stats`, `usage_cost`, `usage_reset`, `usage_quota`, `request_log`, `request_log_clear`, `diagnostics`, `server_info`, `state_export`, `state_import`, `state_reset`, `state_backup`, `state_validate`, `list_backups`, `state_restore`
 
-1. **Orient:** `diagnostics` + `bot_get_profile` + `persona_list` before making changes.
-2. **Retune:** `bot_update_config` (prompt/model/temperature/budget/rate-limit), `bot_tool_set_enabled`, `bot_safety_update`.
-3. **Teach:** `memory_store`, `document_add` (+ `document_search` to verify).
-4. **Schedule:** `task_create` with a cron string, `task_run` to execute now.
-5. **Observe:** `usage_stats`, `usage_cost`, `request_log`, `conversation_stats`.
-6. **Protect:** `state_export` before destructive work; `state_backup` writes a timestamped file; `state_reset`/`state_import`/`memory_clear` need `--confirm true` semantics (`confirm: true`). Never run them unasked.
+## Safety Notes
 
-## Guardrails
-
-- Do not invent conversation/persona IDs — list first, then act on real IDs. Personas and templates also accept names (`--id Coder`), conversations do not.
-- Do not expose or store API keys: the key comes from the environment only.
-- If a tool errors with a blocked-topic message, safety settings are doing their job — report it instead of routing around it.
+- Prefer `state_backup` before destructive state operations.
+- `state_reset`, `state_import`, and `memory_clear` require `"confirm": true`.
+- Start with `diagnostics` and `bot_get_profile` before mutating configuration.
